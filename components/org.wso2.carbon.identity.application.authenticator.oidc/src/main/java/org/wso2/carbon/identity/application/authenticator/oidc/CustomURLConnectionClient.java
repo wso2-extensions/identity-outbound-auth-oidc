@@ -29,6 +29,7 @@ import java.security.SecureRandom;
 import java.util.Map;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
@@ -41,6 +42,25 @@ import org.apache.oltu.oauth2.common.exception.OAuthSystemException;
 import org.apache.oltu.oauth2.common.utils.OAuthUtils;
 
 public class CustomURLConnectionClient implements HttpClient {
+
+    private final KeyManager[] keyManagers;
+
+    /**
+     * Client that never presents a TLS client certificate.
+     */
+    public CustomURLConnectionClient() {
+
+        this(null);
+    }
+
+    /**
+     * Client that presents the certificate from the given key managers, for mutual TLS client authentication.
+     * Null means no client certificate.
+     */
+    public CustomURLConnectionClient(KeyManager[] keyManagers) {
+
+        this.keyManagers = keyManagers;
+    }
 
     @Override
     public <T extends OAuthClientResponse> T execute(OAuthClientRequest request,
@@ -57,8 +77,8 @@ public class CustomURLConnectionClient implements HttpClient {
             URL url = new URL(request.getLocationUri());
             c = url.openConnection();
 
-            // For HTTPS, force an SSLContext that never presents a client cert,
-            // while keeping the default JVM truststore behavior.
+            // For HTTPS, force an SSLContext that presents only the given client cert (none by default, never the
+            // JVM-wide one), while keeping the default JVM truststore behavior.
             if (c instanceof HttpsURLConnection) {
                 HttpsURLConnection https = (HttpsURLConnection) c;
 
@@ -69,8 +89,8 @@ public class CustomURLConnectionClient implements HttpClient {
                 tmf.init((KeyStore) null);
 
                 SSLContext sc = SSLContext.getInstance("TLS");
-                // KeyManagers = null => no client certificate will ever be presented
-                sc.init(null, tmf.getTrustManagers(), new SecureRandom());
+                // KeyManagers = null => no client certificate is presented (every method except mutual TLS)
+                sc.init(keyManagers, tmf.getTrustManagers(), new SecureRandom());
 
                 https.setSSLSocketFactory(sc.getSocketFactory());
                 // Keep default hostname verifier (recommended)

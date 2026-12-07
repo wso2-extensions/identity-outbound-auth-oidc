@@ -23,7 +23,6 @@ import org.apache.commons.lang.StringUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.oltu.oauth2.client.OAuthClient;
-import org.apache.oltu.oauth2.client.URLConnectionClient;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.client.response.OAuthClientResponse;
 import org.apache.oltu.oauth2.common.exception.OAuthProblemException;
@@ -280,8 +279,15 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
         OAuthClientRequest accessTokenRequest = getAccessTokenRequest(flowExecutionContext.getAuthenticatorProperties(), code,
                 flowExecutionContext.getPortalUrl());
 
-        // Create OAuth client that uses custom http client under the hood.
-        OAuthClient oAuthClient = new OAuthClient(new URLConnectionClient());
+        // Same HTTP client as the authenticator: no TLS client certificate unless the method is mutual TLS.
+        OAuthClient oAuthClient;
+        try {
+            oAuthClient = new OAuthClient(OIDCClientAuthenticationUtil.createHttpClient(
+                    flowExecutionContext.getAuthenticatorProperties(),
+                    PrivilegedCarbonContext.getThreadLocalCarbonContext().getTenantDomain()));
+        } catch (OAuthSystemException e) {
+            throw handleFlowEngineServerException("Error while creating the token endpoint client.", e);
+        }
         return getOauthResponse(oAuthClient, accessTokenRequest);
     }
 
