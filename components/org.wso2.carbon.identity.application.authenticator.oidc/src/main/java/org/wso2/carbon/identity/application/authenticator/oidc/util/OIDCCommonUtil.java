@@ -30,6 +30,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 import net.minidev.json.JSONArray;
 import net.minidev.json.JSONObject;
 import org.apache.commons.codec.binary.Base64;
@@ -182,6 +184,21 @@ public class OIDCCommonUtil {
      */
     public static String triggerRequest(String url, String accessToken) throws IOException {
 
+        return triggerRequest(url, accessToken, null);
+    }
+
+    /**
+     * Triggers a request to the given URL with the provided access token, over TLS from the given socket factory.
+     *
+     * @param url              The url to trigger.
+     * @param accessToken      The access token to be used for the request.
+     * @param sslSocketFactory TLS socket factory for an https URL, or null for the JVM defaults.
+     * @return The response from the request.
+     * @throws IOException If an error occurs while reading the response.
+     */
+    public static String triggerRequest(String url, String accessToken, SSLSocketFactory sslSocketFactory)
+            throws IOException {
+
         if (url == null) {
             return StringUtils.EMPTY;
         }
@@ -192,6 +209,9 @@ public class OIDCCommonUtil {
         try {
             URL obj = new URL(url);
             HttpURLConnection urlConnection = (HttpURLConnection) obj.openConnection();
+            if (sslSocketFactory != null && urlConnection instanceof HttpsURLConnection) {
+                ((HttpsURLConnection) urlConnection).setSSLSocketFactory(sslSocketFactory);
+            }
             urlConnection.setRequestMethod("GET");
             urlConnection.setRequestProperty("Authorization", "Bearer " + accessToken);
             reader = new BufferedReader(new InputStreamReader(urlConnection.getInputStream()));

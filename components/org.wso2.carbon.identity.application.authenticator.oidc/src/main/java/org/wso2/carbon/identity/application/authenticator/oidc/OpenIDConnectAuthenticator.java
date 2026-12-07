@@ -103,6 +103,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import javax.net.ssl.SSLSocketFactory;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
@@ -449,6 +450,40 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             LOG.error("Communication error occurred while accessing user info endpoint", e);
         }
 
+        return claims;
+    }
+
+    /**
+     * Get subject attributes. For tls_client_auth the user info request presents the tenant certificate, as the token
+     * request does, so a provider that binds access tokens to the client certificate accepts the token. Every other
+     * method uses {@link #getSubjectAttributes(OAuthClientResponse, Map)}.
+     *
+     * @param token                   OAuthClientResponse
+     * @param authenticatorProperties Map<String, String> (Authenticator property, Property value)
+     * @param tenantDomain            Tenant whose key is the TLS client key.
+     * @return Map<ClaimMapping, String> Claim mappings.
+     */
+    protected Map<ClaimMapping, String> getSubjectAttributesForTenant(OAuthClientResponse token,
+                                                                      Map<String, String> authenticatorProperties,
+                                                                      String tenantDomain) {
+
+        if (!OIDCClientAuthenticationUtil.TLS_CLIENT_AUTH.equals(
+                OIDCClientAuthenticationUtil.getClientAuthenticationMethod(authenticatorProperties))) {
+            return getSubjectAttributes(token, authenticatorProperties);
+        }
+        Map<ClaimMapping, String> claims = new HashMap<>();
+        try {
+            String accessToken = token.getParam(OIDCAuthenticatorConstants.ACCESS_TOKEN);
+            String url = getUserInfoEndpoint(token, authenticatorProperties);
+            if (StringUtils.isBlank(url)) {
+                return claims;
+            }
+            String json = sendRequestWithSocketFactory(url, accessToken,
+                    OIDCClientAuthenticationUtil.createUserInfoSocketFactory(authenticatorProperties, tenantDomain));
+            claims = OIDCCommonUtil.extractUserClaimsFromJsonPayload(json);
+        } catch (IOException | OAuthSystemException e) {
+            LOG.error("Communication error occurred while accessing user info endpoint", e);
+        }
         return claims;
     }
 
@@ -1059,7 +1094,8 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             authenticatedUser = AuthenticatedUser.createFederateAuthenticatedUserFromSubjectIdentifier(
                     getAuthenticateUser(context, jwtAttributeMap, oAuthResponse));
         }
-        claimsMap.putAll(getSubjectAttributes(oAuthResponse, authenticatorProperties));
+        claimsMap.putAll(getSubjectAttributesForTenant(oAuthResponse, authenticatorProperties,
+                context.getTenantDomain()));
         authenticatedUser.setUserAttributes(claimsMap);
         context.setSubject(authenticatedUser);
         if (LoggerUtils.isDiagnosticLogsEnabled() && diagnosticLogBuilder != null) {
@@ -1221,8 +1257,17 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             OAuthAuthzResponse authzResponse = OAuthAuthzResponse.oauthCodeAuthzResponse(request);
             OAuthClientRequest accessTokenRequest = getAccessTokenRequest(context, authzResponse);
 
-            // Create OAuth client that uses custom http client under the hood.
-            OAuthClient oAuthClient = new OAuthClient(new CustomURLConnectionClient());
+            // Create OAuth client that uses custom http client under the hood. It presents a TLS client certificate
+            // only for tls_client_auth.
+            OAuthClient oAuthClient;
+            try {
+                oAuthClient = new OAuthClient(OIDCClientAuthenticationUtil.createHttpClient(
+                        context.getAuthenticatorProperties(), context.getTenantDomain()));
+            } catch (OAuthSystemException e) {
+                setAuthenticatorMessageToContext(ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED, context);
+                throw new AuthenticationFailedException(
+                        ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED.getCode(), e);
+            }
             oAuthResponse = getOauthResponse(oAuthClient, accessTokenRequest);
             if (oAuthResponse != null) {
                 processAuthenticatedUserScopes(context, oAuthResponse.getParam(OAuthConstants.OAuth20Params.SCOPE));
@@ -1721,7 +1766,8 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
                 "client_secret_post");
         clientAuthMethod.setType("string");
         clientAuthMethod.setOptions(new String[]{OIDCClientAuthenticationUtil.CLIENT_SECRET_BASIC,
-                OIDCClientAuthenticationUtil.CLIENT_SECRET_POST, OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT});
+                OIDCClientAuthenticationUtil.CLIENT_SECRET_POST, OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT,
+                OIDCClientAuthenticationUtil.TLS_CLIENT_AUTH});
         clientAuthMethod.setDisplayOrder(12);
         configProperties.add(clientAuthMethod);
 
@@ -1851,11 +1897,26 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
      */
     protected String sendRequest(String url, String accessToken) throws IOException {
 
+        return sendRequestWithSocketFactory(url, accessToken, null);
+    }
+
+    /**
+     * Request user claims from user info endpoint, over TLS from the given socket factory.
+     *
+     * @param url              User info endpoint.
+     * @param accessToken      Access token.
+     * @param sslSocketFactory TLS socket factory, or null for the JVM defaults.
+     * @return Response string.
+     * @throws IOException
+     */
+    protected String sendRequestWithSocketFactory(String url, String accessToken, SSLSocketFactory sslSocketFactory)
+            throws IOException {
+
         if (LOG.isDebugEnabled()) {
             LOG.debug("Claim URL: " + url);
         }
 
-        String response = OIDCCommonUtil.triggerRequest(url, accessToken);
+        String response = OIDCCommonUtil.triggerRequest(url, accessToken, sslSocketFactory);
 
         if (LOG.isDebugEnabled() && IdentityUtil.isTokenLoggable(IdentityConstants.IdentityTokens.USER_ID_TOKEN)) {
             LOG.debug("response: " + response);

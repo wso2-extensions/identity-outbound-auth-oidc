@@ -23,7 +23,6 @@ import org.apache.commons.lang.StringUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.oltu.oauth2.client.OAuthClient;
-import org.apache.oltu.oauth2.client.URLConnectionClient;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.client.response.OAuthClientResponse;
 import org.apache.oltu.oauth2.common.exception.OAuthProblemException;
@@ -280,8 +279,15 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
         OAuthClientRequest accessTokenRequest = getAccessTokenRequest(flowExecutionContext.getAuthenticatorProperties(), code,
                 flowExecutionContext.getPortalUrl());
 
-        // Create OAuth client that uses custom http client under the hood.
-        OAuthClient oAuthClient = new OAuthClient(new URLConnectionClient());
+        // Same HTTP client as the authenticator: no TLS client certificate unless the method is mutual TLS.
+        OAuthClient oAuthClient;
+        try {
+            oAuthClient = new OAuthClient(OIDCClientAuthenticationUtil.createHttpClient(
+                    flowExecutionContext.getAuthenticatorProperties(),
+                    PrivilegedCarbonContext.getThreadLocalCarbonContext().getTenantDomain()));
+        } catch (OAuthSystemException e) {
+            throw handleFlowEngineServerException("Error while creating the token endpoint client.", e);
+        }
         return getOauthResponse(oAuthClient, accessTokenRequest);
     }
 
@@ -576,7 +582,10 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
         Map<String, Object> inputsForLogger = new HashMap<>();
         inputsForLogger.put("endpoint", url);
         try {
-            String json = OIDCCommonUtil.triggerRequest(url, accessToken);
+            // Same TLS client certificate as the token request, for a provider that binds access tokens to it.
+            String json = OIDCCommonUtil.triggerRequest(url, accessToken,
+                    OIDCClientAuthenticationUtil.createUserInfoSocketFactory(authenticatorProperties,
+                            PrivilegedCarbonContext.getThreadLocalCarbonContext().getTenantDomain()));
             Map<ClaimMapping, String> claimMappings = OIDCCommonUtil.extractUserClaimsFromJsonPayload(json);
             if (!claimMappings.isEmpty()) {
                 claims = claimMappings.entrySet().stream()
@@ -587,7 +596,7 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
             }
             logDiagnostic("User claims retrieved successfully from user info endpoint.", SUCCESS,
                           INVOKE_USER_INFO_ENDPOINT, inputsForLogger);
-        } catch (IOException e) {
+        } catch (IOException | OAuthSystemException e) {
             logDiagnostic("Error occurred while accessing user info endpoint.", FAILED, INVOKE_USER_INFO_ENDPOINT,
                           inputsForLogger);
         }

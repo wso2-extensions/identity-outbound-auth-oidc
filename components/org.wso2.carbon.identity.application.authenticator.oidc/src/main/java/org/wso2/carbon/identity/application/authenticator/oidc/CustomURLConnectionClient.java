@@ -24,12 +24,15 @@ import java.io.PrintWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLConnection;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.Map;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 
 import org.apache.oltu.oauth2.client.HttpClient;
@@ -41,6 +44,25 @@ import org.apache.oltu.oauth2.common.exception.OAuthSystemException;
 import org.apache.oltu.oauth2.common.utils.OAuthUtils;
 
 public class CustomURLConnectionClient implements HttpClient {
+
+    private final KeyManager[] keyManagers;
+
+    /**
+     * Client that never presents a TLS client certificate.
+     */
+    public CustomURLConnectionClient() {
+
+        this(null);
+    }
+
+    /**
+     * Client that presents the certificate from the given key managers, for mutual TLS client authentication.
+     * Null means no client certificate.
+     */
+    public CustomURLConnectionClient(KeyManager[] keyManagers) {
+
+        this.keyManagers = keyManagers;
+    }
 
     @Override
     public <T extends OAuthClientResponse> T execute(OAuthClientRequest request,
@@ -57,22 +79,11 @@ public class CustomURLConnectionClient implements HttpClient {
             URL url = new URL(request.getLocationUri());
             c = url.openConnection();
 
-            // For HTTPS, force an SSLContext that never presents a client cert,
-            // while keeping the default JVM truststore behavior.
+            // For HTTPS, force an SSLContext that presents only the given client cert (none by default, never the
+            // JVM-wide one), while keeping the default JVM truststore behavior.
             if (c instanceof HttpsURLConnection) {
                 HttpsURLConnection https = (HttpsURLConnection) c;
-
-                TrustManagerFactory tmf = TrustManagerFactory.getInstance(
-                        TrustManagerFactory.getDefaultAlgorithm()
-                );
-                // Use default JVM truststore (same behavior as HttpsURLConnection defaults)
-                tmf.init((KeyStore) null);
-
-                SSLContext sc = SSLContext.getInstance("TLS");
-                // KeyManagers = null => no client certificate will ever be presented
-                sc.init(null, tmf.getTrustManagers(), new SecureRandom());
-
-                https.setSSLSocketFactory(sc.getSocketFactory());
+                https.setSSLSocketFactory(createSSLSocketFactory());
                 // Keep default hostname verifier (recommended)
                 https.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
             }
@@ -132,6 +143,29 @@ public class CustomURLConnectionClient implements HttpClient {
                 responseCode,
                 responseClass
         );
+    }
+
+    /**
+     * Creates the TLS socket factory this client uses: it presents only the client certificate from the key managers
+     * (none when they are null, never the JVM-wide one) and trusts the default JVM trust store.
+     *
+     * @return TLS socket factory.
+     * @throws OAuthSystemException If the TLS context cannot be created.
+     */
+    public SSLSocketFactory createSSLSocketFactory() throws OAuthSystemException {
+
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            // Use default JVM truststore (same behavior as HttpsURLConnection defaults)
+            tmf.init((KeyStore) null);
+
+            SSLContext sc = SSLContext.getInstance("TLS");
+            // KeyManagers = null => no client certificate is presented (every method except mutual TLS)
+            sc.init(keyManagers, tmf.getTrustManagers(), new SecureRandom());
+            return sc.getSocketFactory();
+        } catch (GeneralSecurityException e) {
+            throw new OAuthSystemException("Error while creating the TLS context.", e);
+        }
     }
 
     @Override
