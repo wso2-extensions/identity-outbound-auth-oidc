@@ -18,7 +18,6 @@
 
 package org.wso2.carbon.identity.application.authenticator.oidc;
 
-import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.lang.ArrayUtils;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.logging.Log;
@@ -27,14 +26,15 @@ import org.apache.oltu.oauth2.client.OAuthClient;
 import org.apache.oltu.oauth2.client.URLConnectionClient;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.client.response.OAuthClientResponse;
-import org.apache.oltu.oauth2.common.OAuth;
 import org.apache.oltu.oauth2.common.exception.OAuthProblemException;
 import org.apache.oltu.oauth2.common.exception.OAuthSystemException;
+import org.wso2.carbon.context.PrivilegedCarbonContext;
 import org.wso2.carbon.identity.application.authentication.framework.config.builder.FileBasedConfigurationBuilder;
 import org.wso2.carbon.identity.application.authentication.framework.config.model.ExternalIdPConfig;
 import org.wso2.carbon.identity.application.authentication.framework.exception.UserSessionException;
 import org.wso2.carbon.identity.application.authentication.framework.store.UserSessionStore;
 import org.wso2.carbon.identity.application.authentication.framework.util.FrameworkUtils;
+import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCClientAuthenticationUtil;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCCommonUtil;
 import org.wso2.carbon.identity.application.common.model.ClaimMapping;
 import org.wso2.carbon.identity.application.common.util.IdentityApplicationConstants;
@@ -70,9 +70,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.oltu.oauth2.common.message.types.GrantType.AUTHORIZATION_CODE;
 import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.CLIENT_ID;
-import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.CLIENT_SECRET;
 import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.Claim.NONCE;
-import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.IS_BASIC_AUTH_ENABLED;
 import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.LogConstants.ActionIDs.INVOKE_TOKEN_ENDPOINT;
 import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.LogConstants.ActionIDs.INVOKE_USER_INFO_ENDPOINT;
 import static org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants.LogConstants.OUTBOUND_AUTH_OIDC_SERVICE;
@@ -293,44 +291,23 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
 
         Map<String, Object> loggerInputs = new HashMap<>();
         String clientId = authenticatorProperties.get(CLIENT_ID);
-        String clientSecret = authenticatorProperties.get(CLIENT_SECRET);
         String tokenEndPoint = getTokenEndpoint(authenticatorProperties);
         loggerInputs.put("clientId", clientId);
         loggerInputs.put("endpoint", tokenEndPoint);
         loggerInputs.put("redirect url", callbackUrl);
 
-        boolean isHTTPBasicAuth = Boolean.parseBoolean(authenticatorProperties.get(IS_BASIC_AUTH_ENABLED));
         OAuthClientRequest accessTokenRequest;
         try {
-            if (isHTTPBasicAuth) {
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("Authenticating to token endpoint: " + tokenEndPoint + " with HTTP basic " +
-                            "authentication scheme.");
-                }
-                OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
-                        .tokenLocation(tokenEndPoint)
-                        .setGrantType(AUTHORIZATION_CODE)
-                        .setRedirectURI(callbackUrl)
-                        .setCode(code);
-
-                accessTokenRequest = tokenRequestBuilder.buildBodyMessage();
-                String base64EncodedCredential = new String(Base64.encodeBase64((clientId + ":" +
-                        clientSecret).getBytes()));
-                accessTokenRequest.addHeader(OAuth.HeaderType.AUTHORIZATION, "Basic " + base64EncodedCredential);
-            } else {
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("Authenticating to token endpoint: " + tokenEndPoint + " including client credentials "
-                            + "in request body.");
-                }
-                OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
-                        .tokenLocation(tokenEndPoint)
-                        .setGrantType(AUTHORIZATION_CODE)
-                        .setClientId(clientId)
-                        .setClientSecret(clientSecret)
-                        .setRedirectURI(callbackUrl)
-                        .setCode(code);
-                accessTokenRequest = tokenRequestBuilder.buildBodyMessage();
-            }
+            OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
+                    .tokenLocation(tokenEndPoint)
+                    .setGrantType(AUTHORIZATION_CODE)
+                    .setRedirectURI(callbackUrl)
+                    .setCode(code);
+            accessTokenRequest = OIDCClientAuthenticationUtil.buildTokenRequest(tokenRequestBuilder,
+                    authenticatorProperties, tokenEndPoint,
+                    PrivilegedCarbonContext.getThreadLocalCarbonContext().getTenantDomain());
+            loggerInputs.put("client authentication method",
+                    OIDCClientAuthenticationUtil.resolveMethod(authenticatorProperties).getValue());
             // set 'Origin' header to access token request.
             if (accessTokenRequest != null) {
                 // fetch the 'Hostname' configured in carbon.xml
@@ -338,7 +315,8 @@ public class OpenIDConnectExecutor extends AuthenticationExecutor {
                 accessTokenRequest.addHeader(OIDCAuthenticatorConstants.HTTP_ORIGIN_HEADER, serverURL);
                 loggerInputs.put("origin", serverURL);
             }
-        } catch (OAuthSystemException | URLBuilderException exception) {
+        } catch (OAuthSystemException | URLBuilderException |
+                 OIDCClientAuthenticationUtil.OIDCClientAuthenticationException exception) {
             throw handleFlowEngineServerException("Error while building the access token request.", exception);
         }
         logDiagnostic("Building the access token request", SUCCESS, INVOKE_TOKEN_ENDPOINT, loggerInputs);

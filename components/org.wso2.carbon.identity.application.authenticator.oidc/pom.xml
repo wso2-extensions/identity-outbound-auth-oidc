@@ -148,6 +148,7 @@
                             version="${oltu.package.import.version.range}",
                             org.apache.oltu.oauth2.common.utils; version="${oltu.package.import.version.range}",
                             org.wso2.carbon.utils.*; version="${carbon.kernel.package.import.version.range}",
+                            org.wso2.carbon.context; version="${carbon.kernel.package.import.version.range}",
                             org.wso2.carbon.identity.oauth.common.*;
                             version="${carbon.identity.oauth.common.package.import.version.range}",
                             net.minidev.json; version="${net.minidev.json.imp.pkg.version.range}",
