@@ -31,12 +31,16 @@ import org.apache.commons.logging.LogFactory;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.common.OAuth;
 import org.apache.oltu.oauth2.common.exception.OAuthSystemException;
+import org.wso2.carbon.identity.application.authenticator.oidc.CustomURLConnectionClient;
 import org.wso2.carbon.identity.application.authenticator.oidc.OIDCAuthenticatorConstants;
 import org.wso2.carbon.identity.core.util.IdentityTenantUtil;
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
 import org.wso2.carbon.identity.oauth2.util.OAuth2Util;
 
+import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.security.Key;
+import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.util.Collections;
@@ -45,9 +49,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
+import javax.net.ssl.KeyManagerFactory;
+
 /**
  * Applies the client authentication method of a federated OIDC connection to its token request.
- * Supports client_secret_basic, client_secret_post and private_key_jwt (OIDC Core 1.0 section 9, RFC 7523).
+ * Supports client_secret_basic, client_secret_post, private_key_jwt (OIDC Core 1.0 section 9, RFC 7523) and mutual
+ * TLS (tls_client_auth and self_signed_tls_client_auth, RFC 8705 section 2).
  */
 public class OIDCClientAuthenticationUtil {
 
@@ -67,6 +74,14 @@ public class OIDCClientAuthenticationUtil {
         return new SigningKey((PrivateKey) key, OAuth2Util.getKID(certificate, JWSAlgorithm.RS256, tenantDomain));
     };
 
+    // Presents the same tenant key and certificate as the TLS client certificate for mutual TLS.
+    private static ClientCertificateResolver clientCertificateResolver = tenantDomain -> {
+        int tenantId = IdentityTenantUtil.getTenantId(tenantDomain);
+        Key key = OAuth2Util.getPrivateKey(tenantDomain, tenantId);
+        Certificate certificate = OAuth2Util.getCertificate(tenantDomain, tenantId);
+        return new ClientCertificate((PrivateKey) key, new Certificate[]{certificate});
+    };
+
     private OIDCClientAuthenticationUtil() {
 
     }
@@ -78,7 +93,9 @@ public class OIDCClientAuthenticationUtil {
 
         CLIENT_SECRET_BASIC("client_secret_basic"),
         CLIENT_SECRET_POST("client_secret_post"),
-        PRIVATE_KEY_JWT("private_key_jwt");
+        PRIVATE_KEY_JWT("private_key_jwt"),
+        TLS_CLIENT_AUTH("tls_client_auth"),
+        SELF_SIGNED_TLS_CLIENT_AUTH("self_signed_tls_client_auth");
 
         private final String value;
 
@@ -90,6 +107,14 @@ public class OIDCClientAuthenticationUtil {
         public String getValue() {
 
             return value;
+        }
+
+        /**
+         * Whether the client proves possession of its key in the TLS handshake (RFC 8705) rather than in the request.
+         */
+        public boolean isMutualTls() {
+
+            return this == TLS_CLIENT_AUTH || this == SELF_SIGNED_TLS_CLIENT_AUTH;
         }
 
         public static ClientAuthenticationMethod fromValue(String value) {
@@ -163,12 +188,60 @@ public class OIDCClientAuthenticationUtil {
                         .setParameter(CLIENT_ASSERTION_TYPE, CLIENT_ASSERTION_TYPE_JWT_BEARER)
                         .setParameter(CLIENT_ASSERTION, buildClientAssertion(clientId, tokenEndpoint, tenantDomain))
                         .buildBodyMessage();
+            case TLS_CLIENT_AUTH:
+            case SELF_SIGNED_TLS_CLIENT_AUTH:
+                // The TLS client certificate authenticates the client (see createHttpClient). The request only
+                // identifies it, with no secret or assertion.
+                if (StringUtils.isBlank(clientId)) {
+                    throw new OIDCClientAuthenticationException("Client ID is required for " + method.getValue());
+                }
+                requireHttps(tokenEndpoint, method);
+                return tokenRequestBuilder.setClientId(clientId).buildBodyMessage();
             case CLIENT_SECRET_POST:
             default:
                 return tokenRequestBuilder
                         .setClientId(clientId)
                         .setClientSecret(authenticatorProperties.get(OIDCAuthenticatorConstants.CLIENT_SECRET))
                         .buildBodyMessage();
+        }
+    }
+
+    /**
+     * Creates the HTTP client for the token request. For tls_client_auth and self_signed_tls_client_auth it presents
+     * the tenant key and certificate, for this request only. For every other method it never presents a client
+     * certificate, so a JVM-wide key store can't add a second authentication method to the request.
+     *
+     * @param authenticatorProperties Connection properties.
+     * @param tenantDomain            Tenant whose key is the TLS client key.
+     * @return HTTP client for the token request.
+     * @throws OIDCClientAuthenticationException If the method is not supported or the tenant key cannot be loaded.
+     */
+    public static CustomURLConnectionClient createHttpClient(Map<String, String> authenticatorProperties,
+                                                             String tenantDomain)
+            throws OIDCClientAuthenticationException {
+
+        ClientAuthenticationMethod method = resolveMethod(authenticatorProperties);
+        if (!method.isMutualTls()) {
+            return new CustomURLConnectionClient();
+        }
+        try {
+            ClientCertificate clientCertificate = clientCertificateResolver.resolve(tenantDomain);
+            // A key store with only this entry, so the key manager has nothing else to choose from.
+            char[] password = UUID.randomUUID().toString().toCharArray();
+            KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
+            keyStore.load(null, null);
+            keyStore.setKeyEntry("client", clientCertificate.privateKey, password, clientCertificate.chain);
+            KeyManagerFactory keyManagerFactory =
+                    KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            keyManagerFactory.init(keyStore, password);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Presenting the TLS client certificate of tenant: " + tenantDomain + " for " +
+                        method.getValue());
+            }
+            return new CustomURLConnectionClient(keyManagerFactory.getKeyManagers());
+        } catch (IdentityOAuth2Exception | GeneralSecurityException | IOException | ClassCastException e) {
+            throw new OIDCClientAuthenticationException("Error while loading the TLS client certificate for " +
+                    "tenant: " + tenantDomain, e);
         }
     }
 
@@ -182,9 +255,7 @@ public class OIDCClientAuthenticationUtil {
         if (StringUtils.isBlank(clientId)) {
             throw new OIDCClientAuthenticationException("Client ID is required for private_key_jwt.");
         }
-        if (StringUtils.isBlank(tokenEndpoint) || !tokenEndpoint.toLowerCase(Locale.ENGLISH).startsWith("https://")) {
-            throw new OIDCClientAuthenticationException("private_key_jwt requires an https token endpoint.");
-        }
+        requireHttps(tokenEndpoint, ClientAuthenticationMethod.PRIVATE_KEY_JWT);
 
         long now = System.currentTimeMillis();
         JWTClaimsSet claims = new JWTClaimsSet.Builder()
@@ -207,6 +278,14 @@ public class OIDCClientAuthenticationUtil {
         } catch (IdentityOAuth2Exception | JOSEException | ClassCastException e) {
             throw new OIDCClientAuthenticationException("Error while signing the client assertion for tenant: " +
                     tenantDomain, e);
+        }
+    }
+
+    private static void requireHttps(String tokenEndpoint, ClientAuthenticationMethod method)
+            throws OIDCClientAuthenticationException {
+
+        if (StringUtils.isBlank(tokenEndpoint) || !tokenEndpoint.toLowerCase(Locale.ENGLISH).startsWith("https://")) {
+            throw new OIDCClientAuthenticationException(method.getValue() + " requires an https token endpoint.");
         }
     }
 
@@ -237,6 +316,36 @@ public class OIDCClientAuthenticationUtil {
     static void setSigningKeyResolver(SigningKeyResolver resolver) {
 
         signingKeyResolver = resolver;
+    }
+
+    /**
+     * Resolves the tenant's TLS client key and certificate chain. Replaceable in tests, where OAuth2Util cannot be
+     * used.
+     */
+    @FunctionalInterface
+    interface ClientCertificateResolver {
+
+        ClientCertificate resolve(String tenantDomain) throws IdentityOAuth2Exception;
+    }
+
+    /**
+     * TLS client private key and certificate chain.
+     */
+    static final class ClientCertificate {
+
+        private final PrivateKey privateKey;
+        private final Certificate[] chain;
+
+        ClientCertificate(PrivateKey privateKey, Certificate[] chain) {
+
+            this.privateKey = privateKey;
+            this.chain = chain;
+        }
+    }
+
+    static void setClientCertificateResolver(ClientCertificateResolver resolver) {
+
+        clientCertificateResolver = resolver;
     }
 
     /**

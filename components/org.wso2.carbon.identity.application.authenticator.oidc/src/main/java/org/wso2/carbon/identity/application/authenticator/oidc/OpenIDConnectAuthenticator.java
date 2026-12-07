@@ -28,7 +28,6 @@ import org.apache.commons.lang.StringUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.apache.oltu.oauth2.client.OAuthClient;
-import org.apache.oltu.oauth2.client.URLConnectionClient;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.client.response.OAuthAuthzResponse;
 import org.apache.oltu.oauth2.client.response.OAuthClientResponse;
@@ -1221,8 +1220,18 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             OAuthAuthzResponse authzResponse = OAuthAuthzResponse.oauthCodeAuthzResponse(request);
             OAuthClientRequest accessTokenRequest = getAccessTokenRequest(context, authzResponse);
 
-            // Create OAuth client that uses custom http client under the hood.
-            OAuthClient oAuthClient = new OAuthClient(new CustomURLConnectionClient());
+            // Create OAuth client that uses custom http client under the hood. It presents a TLS client certificate
+            // only for the mutual TLS methods.
+            OAuthClient oAuthClient;
+            try {
+                oAuthClient = new OAuthClient(OIDCClientAuthenticationUtil.createHttpClient(
+                        context.getAuthenticatorProperties(), context.getTenantDomain()));
+            } catch (OIDCClientAuthenticationUtil.OIDCClientAuthenticationException e) {
+                LOG.error("Client authentication to the token endpoint failed. " + e.getMessage());
+                setAuthenticatorMessageToContext(ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED, context);
+                throw new AuthenticationFailedException(
+                        ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED.getCode(), e);
+            }
             oAuthResponse = getOauthResponse(oAuthClient, accessTokenRequest);
             if (oAuthResponse != null) {
                 processAuthenticatedUserScopes(context, oAuthResponse.getParam(OAuthConstants.OAuth20Params.SCOPE));
@@ -1605,7 +1614,7 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
         Property clientSecret = new Property();
         clientSecret.setName(IdentityApplicationConstants.Authenticator.OIDC.CLIENT_SECRET);
         clientSecret.setDisplayName("Client Secret");
-        // Not required when the connection uses private_key_jwt.
+        // Not required when the connection uses private_key_jwt or mutual TLS.
         clientSecret.setRequired(false);
         clientSecret.setDescription("Enter OAuth2/OpenID Connect client secret value");
         clientSecret.setType("string");
@@ -1717,7 +1726,9 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
         clientAuthMethod.setOptions(new String[]{
                 OIDCClientAuthenticationUtil.ClientAuthenticationMethod.CLIENT_SECRET_BASIC.getValue(),
                 OIDCClientAuthenticationUtil.ClientAuthenticationMethod.CLIENT_SECRET_POST.getValue(),
-                OIDCClientAuthenticationUtil.ClientAuthenticationMethod.PRIVATE_KEY_JWT.getValue()});
+                OIDCClientAuthenticationUtil.ClientAuthenticationMethod.PRIVATE_KEY_JWT.getValue(),
+                OIDCClientAuthenticationUtil.ClientAuthenticationMethod.TLS_CLIENT_AUTH.getValue(),
+                OIDCClientAuthenticationUtil.ClientAuthenticationMethod.SELF_SIGNED_TLS_CLIENT_AUTH.getValue()});
         clientAuthMethod.setDisplayOrder(12);
         configProperties.add(clientAuthMethod);
 
