@@ -21,7 +21,6 @@ import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import net.minidev.json.JSONArray;
-import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang.ArrayUtils;
@@ -33,7 +32,6 @@ import org.apache.oltu.oauth2.client.URLConnectionClient;
 import org.apache.oltu.oauth2.client.request.OAuthClientRequest;
 import org.apache.oltu.oauth2.client.response.OAuthAuthzResponse;
 import org.apache.oltu.oauth2.client.response.OAuthClientResponse;
-import org.apache.oltu.oauth2.common.OAuth;
 import org.apache.oltu.oauth2.common.exception.OAuthProblemException;
 import org.apache.oltu.oauth2.common.exception.OAuthSystemException;
 import org.apache.oltu.oauth2.common.message.types.GrantType;
@@ -54,6 +52,7 @@ import org.wso2.carbon.identity.application.authentication.framework.util.Framew
 import org.wso2.carbon.identity.application.authentication.framework.util.FrameworkUtils;
 import org.wso2.carbon.identity.application.authenticator.oidc.model.OIDCStateInfo;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCErrorConstants.ErrorMessages;
+import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCClientAuthenticationUtil;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCCommonUtil;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCTokenValidationUtil;
 import org.wso2.carbon.identity.application.common.model.ClaimMapping;
@@ -1472,8 +1471,6 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
 
         Map<String, String> authenticatorProperties = context.getAuthenticatorProperties();
 
-        String clientId = authenticatorProperties.get(OIDCAuthenticatorConstants.CLIENT_ID);
-        String clientSecret = authenticatorProperties.get(OIDCAuthenticatorConstants.CLIENT_SECRET);
         String tokenEndPoint = getTokenEndpoint(authenticatorProperties);
         boolean isPKCEEnabled = Boolean.parseBoolean(
                 authenticatorProperties.get(OIDCAuthenticatorConstants.IS_PKCE_ENABLED));
@@ -1484,56 +1481,26 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             callbackUrl = getCallbackUrl(authenticatorProperties, context);
         }
 
-        boolean isHTTPBasicAuth = Boolean.parseBoolean(authenticatorProperties.get(OIDCAuthenticatorConstants
-                .IS_BASIC_AUTH_ENABLED));
-
         OAuthClientRequest accessTokenRequest;
         try {
-            if (isHTTPBasicAuth) {
-
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("Authenticating to token endpoint: " + tokenEndPoint + " with HTTP basic " +
-                            "authentication scheme.");
-                }
-
-                OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
-                        .tokenLocation(tokenEndPoint)
-                        .setGrantType(GrantType.AUTHORIZATION_CODE)
-                        .setRedirectURI(callbackUrl)
-                        .setCode(authzResponse.getCode());
-
-                if (isPKCEEnabled) {
-                    if (StringUtils.isEmpty(codeVerifier)) {
-                        throw new AuthenticationFailedException("PKCE is enabled, but the code verifier is not found.");
-                    }
-                    tokenRequestBuilder.setParameter("code_verifier", codeVerifier);
-                }
-
-                accessTokenRequest = tokenRequestBuilder.buildBodyMessage();
-                String base64EncodedCredential = new String(Base64.encodeBase64((clientId + ":" +
-                        clientSecret).getBytes()));
-                accessTokenRequest.addHeader(OAuth.HeaderType.AUTHORIZATION, "Basic " + base64EncodedCredential);
-            } else {
-
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("Authenticating to token endpoint: " + tokenEndPoint + " including client credentials "
-                            + "in request body.");
-                }
-                OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
-                        .tokenLocation(tokenEndPoint)
-                        .setGrantType(GrantType.AUTHORIZATION_CODE)
-                        .setClientId(clientId)
-                        .setClientSecret(clientSecret)
-                        .setRedirectURI(callbackUrl)
-                        .setCode(authzResponse.getCode());
-                if (isPKCEEnabled) {
-                    if (StringUtils.isEmpty(codeVerifier)) {
-                        throw new AuthenticationFailedException("PKCE is enabled, but the code verifier is not found.");
-                    }
-                    tokenRequestBuilder.setParameter("code_verifier", codeVerifier);
-                }
-                accessTokenRequest = tokenRequestBuilder.buildBodyMessage();
+            if (LOG.isDebugEnabled()) {
+                LOG.debug(OIDCClientAuthenticationUtil.getClientAuthenticationLogMessage(
+                        OIDCClientAuthenticationUtil.getClientAuthenticationMethod(authenticatorProperties),
+                        tokenEndPoint));
             }
+            OAuthClientRequest.TokenRequestBuilder tokenRequestBuilder = OAuthClientRequest
+                    .tokenLocation(tokenEndPoint)
+                    .setGrantType(GrantType.AUTHORIZATION_CODE)
+                    .setRedirectURI(callbackUrl)
+                    .setCode(authzResponse.getCode());
+            if (isPKCEEnabled) {
+                if (StringUtils.isEmpty(codeVerifier)) {
+                    throw new AuthenticationFailedException("PKCE is enabled, but the code verifier is not found.");
+                }
+                tokenRequestBuilder.setParameter("code_verifier", codeVerifier);
+            }
+            accessTokenRequest = OIDCClientAuthenticationUtil.buildTokenRequest(tokenRequestBuilder,
+                    authenticatorProperties, tokenEndPoint, context.getTenantDomain());
             context.removeProperty(OIDCAuthenticatorConstants.PKCE_CODE_VERIFIER);
             // set 'Origin' header to access token request.
             if (accessTokenRequest != null) {
@@ -1639,8 +1606,11 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
         Property clientSecret = new Property();
         clientSecret.setName(IdentityApplicationConstants.Authenticator.OIDC.CLIENT_SECRET);
         clientSecret.setDisplayName("Client Secret");
-        clientSecret.setRequired(true);
-        clientSecret.setDescription("Enter OAuth2/OpenID Connect client secret value");
+        // Required for client_secret_basic and client_secret_post only. Metadata can't express that, so it is
+        // optional here and the token request rejects a missing secret for those methods.
+        clientSecret.setRequired(false);
+        clientSecret.setDescription("Enter OAuth2/OpenID Connect client secret value. Required for "
+                + "client_secret_basic and client_secret_post.");
         clientSecret.setType("string");
         clientSecret.setDisplayOrder(2);
         clientSecret.setConfidential(true);
@@ -1723,9 +1693,12 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
         enableBasicAuth.setName(IdentityApplicationConstants.Authenticator.OIDC.IS_BASIC_AUTH_ENABLED);
         enableBasicAuth.setDisplayName("Enable HTTP basic auth for client authentication");
         enableBasicAuth.setRequired(false);
+        // Deprecated in favour of ClientAuthenticationMethod. Still read when that isn't set, so existing
+        // connections and API clients that only send this flag keep working.
         enableBasicAuth.setDescription(
-                "Specifies that HTTP basic authentication should be used for client authentication, " +
-                        "else client credentials will be included in the request body");
+                "Deprecated: use Client Authentication Method instead. Used only when Client Authentication " +
+                        "Method is not set: specifies that HTTP basic authentication should be used for client " +
+                        "authentication, else client credentials will be included in the request body");
         enableBasicAuth.setType("boolean");
         enableBasicAuth.setDisplayOrder(11);
         configProperties.add(enableBasicAuth);
@@ -1738,6 +1711,19 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
         enablePKCE.setType(TYPE_BOOLEAN);
         enablePKCE.setDisplayOrder(10);
         configProperties.add(enablePKCE);
+
+        Property clientAuthMethod = new Property();
+        clientAuthMethod.setName(OIDCAuthenticatorConstants.CLIENT_AUTHENTICATION_METHOD);
+        clientAuthMethod.setDisplayName("Client Authentication Method");
+        clientAuthMethod.setRequired(false);
+        clientAuthMethod.setDescription("Method used to authenticate to the token endpoint. When not set, " +
+                "'Enable HTTP basic auth for client authentication' decides between client_secret_basic and " +
+                "client_secret_post");
+        clientAuthMethod.setType("string");
+        clientAuthMethod.setOptions(new String[]{OIDCClientAuthenticationUtil.CLIENT_SECRET_BASIC,
+                OIDCClientAuthenticationUtil.CLIENT_SECRET_POST, OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT});
+        clientAuthMethod.setDisplayOrder(12);
+        configProperties.add(clientAuthMethod);
 
         return configProperties;
     }
