@@ -1221,8 +1221,17 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
             OAuthAuthzResponse authzResponse = OAuthAuthzResponse.oauthCodeAuthzResponse(request);
             OAuthClientRequest accessTokenRequest = getAccessTokenRequest(context, authzResponse);
 
-            // Create OAuth client that uses custom http client under the hood.
-            OAuthClient oAuthClient = new OAuthClient(new CustomURLConnectionClient());
+            // Create OAuth client that uses custom http client under the hood. It presents a TLS client certificate
+            // only for the mutual TLS methods.
+            OAuthClient oAuthClient;
+            try {
+                oAuthClient = new OAuthClient(OIDCClientAuthenticationUtil.createHttpClient(
+                        context.getAuthenticatorProperties(), context.getTenantDomain()));
+            } catch (OAuthSystemException e) {
+                setAuthenticatorMessageToContext(ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED, context);
+                throw new AuthenticationFailedException(
+                        ErrorMessages.BUILDING_ACCESS_TOKEN_REQUEST_FAILED.getCode(), e);
+            }
             oAuthResponse = getOauthResponse(oAuthClient, accessTokenRequest);
             if (oAuthResponse != null) {
                 processAuthenticatedUserScopes(context, oAuthResponse.getParam(OAuthConstants.OAuth20Params.SCOPE));
@@ -1721,7 +1730,8 @@ public class OpenIDConnectAuthenticator extends AbstractApplicationAuthenticator
                 "client_secret_post");
         clientAuthMethod.setType("string");
         clientAuthMethod.setOptions(new String[]{OIDCClientAuthenticationUtil.CLIENT_SECRET_BASIC,
-                OIDCClientAuthenticationUtil.CLIENT_SECRET_POST, OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT});
+                OIDCClientAuthenticationUtil.CLIENT_SECRET_POST, OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT,
+                OIDCClientAuthenticationUtil.TLS_CLIENT_AUTH, OIDCClientAuthenticationUtil.SELF_SIGNED_TLS_CLIENT_AUTH});
         clientAuthMethod.setDisplayOrder(12);
         configProperties.add(clientAuthMethod);
 
