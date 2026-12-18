@@ -54,6 +54,7 @@ import org.wso2.carbon.identity.application.authentication.framework.util.Framew
 import org.wso2.carbon.identity.application.authentication.framework.util.FrameworkUtils;
 import org.wso2.carbon.identity.application.authenticator.oidc.internal.OpenIDConnectAuthenticatorDataHolder;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCCommonUtil;
+import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCClientAuthenticationUtil;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCErrorConstants;
 import org.wso2.carbon.identity.application.authenticator.oidc.util.OIDCTokenValidationUtil;
 import org.wso2.carbon.identity.application.common.model.ClaimMapping;
@@ -231,6 +232,11 @@ public class OpenIDConnectAuthenticatorTest {
         // in the tests
         OIDCErrorConstants.ErrorMessages ignored 
                 = OIDCErrorConstants.ErrorMessages.ACCESS_TOKEN_EMPTY_OR_NULL;
+        try {
+            Class.forName(OIDCClientAuthenticationUtil.class.getName());
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @AfterMethod
