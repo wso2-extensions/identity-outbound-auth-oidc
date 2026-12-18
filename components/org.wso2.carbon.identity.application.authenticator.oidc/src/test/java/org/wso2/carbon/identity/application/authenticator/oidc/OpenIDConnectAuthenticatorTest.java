@@ -90,6 +90,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
@@ -124,6 +126,7 @@ public class OpenIDConnectAuthenticatorTest {
 
     private static final String OIDC_PARAM_MAP_STRING = "oidc:param.map";
     private static final String HTTPS_LOCALHOST_9443 = "https://localhost:9443";
+    private static final String USER_INFO_URL = "https://op.example.com/oauth2/userinfo";
     private static final String COMMA_SEPARATOR = ",";
     @Mock
     private HttpServletRequest mockServletRequest;
@@ -1072,6 +1075,105 @@ public class OpenIDConnectAuthenticatorTest {
     }
 
     @Test
+    public void testSendRequestUsesGivenSocketFactory() throws Exception {
+
+        HttpsURLConnection httpsConnection = mock(HttpsURLConnection.class);
+        when(httpsConnection.getInputStream()).thenReturn(IOUtils.toInputStream("{}", "UTF-8"));
+        addConstruction(URL.class, (mock, ctx) -> when(mock.openConnection()).thenReturn(httpsConnection));
+        SSLSocketFactory socketFactory = mock(SSLSocketFactory.class);
+
+        openIDConnectAuthenticator.sendRequestWithSocketFactory("https://op.example.com/oauth2/userinfo", accessToken,
+                socketFactory);
+
+        Mockito.verify(httpsConnection).setSSLSocketFactory(socketFactory);
+    }
+
+    @Test
+    public void testSendRequestKeepsJvmDefaultsWithoutSocketFactory() throws Exception {
+
+        HttpsURLConnection httpsConnection = mock(HttpsURLConnection.class);
+        when(httpsConnection.getInputStream()).thenReturn(IOUtils.toInputStream("{}", "UTF-8"));
+        addConstruction(URL.class, (mock, ctx) -> when(mock.openConnection()).thenReturn(httpsConnection));
+
+        openIDConnectAuthenticator.sendRequest("https://op.example.com/oauth2/userinfo", accessToken);
+
+        Mockito.verify(httpsConnection, Mockito.never()).setSSLSocketFactory(any());
+    }
+
+    @DataProvider
+    public Object[][] nonMutualTlsMethods() {
+
+        return new Object[][]{{null}, {OIDCClientAuthenticationUtil.CLIENT_SECRET_BASIC},
+                {OIDCClientAuthenticationUtil.CLIENT_SECRET_POST}, {OIDCClientAuthenticationUtil.PRIVATE_KEY_JWT}};
+    }
+
+    @Test(dataProvider = "nonMutualTlsMethods")
+    public void testSubjectAttributesKeepJvmDefaultsForOtherMethods(String method) throws Exception {
+
+        Map<String, String> props = userInfoProps(method);
+        OpenIDConnectAuthenticator authenticator = Mockito.spy(new OpenIDConnectAuthenticator());
+        Mockito.doReturn(new HashMap<ClaimMapping, String>()).when(authenticator)
+                .getSubjectAttributes(mockOAuthClientResponse, props);
+
+        authenticator.getSubjectAttributesForTenant(mockOAuthClientResponse, props, superTenantDomain);
+
+        Mockito.verify(authenticator).getSubjectAttributes(mockOAuthClientResponse, props);
+        Mockito.verify(authenticator, Mockito.never()).sendRequestWithSocketFactory(anyString(), anyString(), any());
+    }
+
+    @Test
+    public void testSubjectAttributesPresentTenantCertificateForMutualTls() throws Exception {
+
+        Map<String, String> props = userInfoProps(OIDCClientAuthenticationUtil.TLS_CLIENT_AUTH);
+        when(mockOAuthClientResponse.getParam(OIDCAuthenticatorConstants.ACCESS_TOKEN)).thenReturn(accessToken);
+        SSLSocketFactory socketFactory = mock(SSLSocketFactory.class);
+        OpenIDConnectAuthenticator authenticator = Mockito.spy(new OpenIDConnectAuthenticator());
+        Mockito.doReturn("{\"email\":\"user@example.com\"}").when(authenticator)
+                .sendRequestWithSocketFactory(USER_INFO_URL, accessToken, socketFactory);
+
+        try (MockedStatic<OIDCClientAuthenticationUtil> clientAuthUtil = Mockito.mockStatic(
+                OIDCClientAuthenticationUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            clientAuthUtil.when(() -> OIDCClientAuthenticationUtil.createUserInfoSocketFactory(props,
+                    superTenantDomain)).thenReturn(socketFactory);
+
+            Map<ClaimMapping, String> claims = authenticator.getSubjectAttributesForTenant(mockOAuthClientResponse,
+                    props, superTenantDomain);
+
+            assertEquals(claims.size(), 1);
+            assertEquals(claims.values().iterator().next(), "user@example.com");
+            Mockito.verify(authenticator, Mockito.never()).getSubjectAttributes(mockOAuthClientResponse, props);
+        }
+    }
+
+    @Test
+    public void testSubjectAttributesSkipMutualTlsWithoutUserInfoEndpoint() throws Exception {
+
+        Map<String, String> props = userInfoProps(OIDCClientAuthenticationUtil.TLS_CLIENT_AUTH);
+        props.remove(IdentityApplicationConstants.Authenticator.OIDC.USER_INFO_URL);
+        OpenIDConnectAuthenticator authenticator = Mockito.spy(new OpenIDConnectAuthenticator());
+
+        try (MockedStatic<OIDCClientAuthenticationUtil> clientAuthUtil = Mockito.mockStatic(
+                OIDCClientAuthenticationUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            assertTrue(authenticator.getSubjectAttributesForTenant(mockOAuthClientResponse, props, superTenantDomain)
+                    .isEmpty());
+            clientAuthUtil.verify(() -> OIDCClientAuthenticationUtil.createUserInfoSocketFactory(anyMap(),
+                    anyString()), Mockito.never());
+            Mockito.verify(authenticator, Mockito.never())
+                    .sendRequestWithSocketFactory(anyString(), anyString(), any());
+        }
+    }
+
+    private static Map<String, String> userInfoProps(String method) {
+
+        Map<String, String> props = new HashMap<>();
+        if (method != null) {
+            props.put(OIDCAuthenticatorConstants.CLIENT_AUTHENTICATION_METHOD, method);
+        }
+        props.put(IdentityApplicationConstants.Authenticator.OIDC.USER_INFO_URL, USER_INFO_URL);
+        return props;
+    }
+
+    @Test
     public void testGetOauthResponseWithoutExceptions() throws OAuthSystemException,
             OAuthProblemException, AuthenticationFailedException {
 
@@ -1124,6 +1226,8 @@ public class OpenIDConnectAuthenticatorTest {
         authzResponseStatic.when(() -> OAuthAuthzResponse.oauthCodeAuthzResponse(mockServletRequest)).thenReturn(mockOAuthzResponse);
         // Mock OIDCCommonUtil to avoid outbound HTTPS calls
         oidcCommonUtilStatic.when(() -> OIDCCommonUtil.triggerRequest(anyString(), anyString())).thenReturn("{}");
+        oidcCommonUtilStatic.when(() -> OIDCCommonUtil.triggerRequest(anyString(), anyString(), any()))
+                .thenReturn("{}");
         oidcCommonUtilStatic.when(() -> OIDCCommonUtil.parseIDToken(anyString())).thenCallRealMethod();
         identityUtilStatic.when(() -> IdentityUtil.convertToJSONObject(anyMap())).thenCallRealMethod();
         identityUtilStatic.when(() -> IdentityUtil.convertToJSONArray(anyList())).thenCallRealMethod();
